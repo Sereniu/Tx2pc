@@ -1,0 +1,5 @@
+﻿testrun/
+*.log
+*.wal
+*.out
+*.pdf

@@ -1,5 +1,0 @@
-21:31:03.322 [coord] 协调者启动, 监听 127.0.0.1:9000, 参与者=[('p1', 9001), ('p2', 9002)], failpoint=''
-21:31:03.668 [coord] tx=2 阶段一: 向 ['p1', 'p2'] 发 prepare
-21:31:03.701 [coord] tx=2 投票={'p1': False, 'p2': True} => 决定=ABORT
-21:31:03.702 [coord] tx=2 决定已写 WAL, 阶段二广播
-21:31:03.707 [coord] tx=2 完成, decision=False

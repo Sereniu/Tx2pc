@@ -1,2 +1,0 @@
-{"tx": 2, "state": "VOTED_NO", "ops": [{"node": "p1", "type": "ADD", "key": "A", "delta": -500}], "writes": {}, "reads": {}, "ts": 1796736663.674}
-{"tx": 2, "state": "ABORTED", "ts": 1796736663.703}

@@ -1,6 +1,0 @@
-21:31:10.748 [p1] 恢复完成: phase={} db={'A': 100}
-21:31:10.749 [p1] 参与者 p1 启动, 监听 127.0.0.1:9001 failpoint=''
-21:31:12.194 [p1] prepare tx=4 预执行通过 (ok), WAL 写入 PREPARED
-21:31:14.512 [p1] prepare tx=4 重复请求, 直接返回缓存投票 True
-21:31:14.524 [p1] commit tx=4 decision=True, WAL 写入 COMMITTED
-21:31:14.528 [p1] commit tx=4 数据落盘 db={'A': 50}

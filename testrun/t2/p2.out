@@ -1,5 +1,0 @@
-21:31:02.807 [p2] 恢复完成: phase={} db={'B': 100}
-21:31:02.808 [p2] 参与者 p2 启动, 监听 127.0.0.1:9002 failpoint=''
-21:31:03.700 [p2] prepare tx=2 预执行通过 (ok), WAL 写入 PREPARED
-21:31:03.706 [p2] commit tx=2 decision=False, WAL 写入 ABORTED
-21:31:03.706 [p2] commit tx=2 中止, 丢弃预执行结果, db 不变={'B': 100}

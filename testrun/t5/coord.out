@@ -1,5 +1,0 @@
-21:31:20.642 [coord] 协调者启动, 监听 127.0.0.1:9000, 参与者=[('p1', 9001), ('p2', 9002)], failpoint='after_decision_log'
-21:31:20.959 [coord] tx=5 阶段一: 向 ['p1', 'p2'] 发 prepare
-21:31:20.971 [coord] tx=5 投票={'p1': True, 'p2': True} => 决定=COMMIT
-21:31:20.971 [coord] tx=5 决定已写 WAL, 阶段二广播
-21:31:20.972 [coord] FAILPOINT: 在 after_decision_log 处注入崩溃, 进程立即退出

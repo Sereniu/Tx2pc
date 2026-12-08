@@ -1,5 +1,0 @@
-21:31:15.195 [p1] 恢复完成: phase={} db={'A': 100}
-21:31:15.195 [p1] 参与者 p1 启动, 监听 127.0.0.1:9001 failpoint=''
-21:31:16.589 [p1] prepare tx=4 预执行通过 (ok), WAL 写入 PREPARED
-21:31:18.885 [p1] commit tx=4 decision=True, WAL 写入 COMMITTED
-21:31:18.888 [p1] commit tx=4 数据落盘 db={'A': 50}

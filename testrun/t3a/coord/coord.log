@@ -1,6 +1,0 @@
-21:31:05.061 [coord] 协调者启动, 监听 127.0.0.1:9000, 参与者=[('p1', 9001), ('p2', 9002)], failpoint=''
-21:31:05.416 [coord] tx=3 阶段一: 向 ['p1', 'p2'] 发 prepare
-21:31:05.476 [coord] RPC prepare 失败(ConnectionResetError), 0.3s 后重试
-21:31:06.794 [coord] tx=3 投票={'p1': True, 'p2': True} => 决定=COMMIT
-21:31:06.795 [coord] tx=3 决定已写 WAL, 阶段二广播
-21:31:06.844 [coord] tx=3 完成, decision=True
