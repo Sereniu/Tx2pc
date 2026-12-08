@@ -1,0 +1,6 @@
+21:30:43.386 [coord] 协调者启动, 监听 127.0.0.1:9000, 参与者=[('p1', 9001), ('p2', 9002)], failpoint=''
+21:30:45.647 [coord] tx=101 阶段一: 向 ['p1', 'p2'] 发 prepare
+21:30:45.690 [coord] tx=101 投票={'p1': True, 'p2': True} => 决定=COMMIT
+21:30:45.691 [coord] tx=101 决定已写 WAL, 阶段二广播
+21:30:45.702 [coord] tx=101 完成, decision=True
+21:30:45.900 [coord] submit tx=101 重复提交, 返回缓存结果 {'ok': True, 'decision': True}

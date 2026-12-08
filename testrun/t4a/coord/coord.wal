@@ -1,0 +1,3 @@
+{"tx": 4, "state": "PREPARING", "ops": [{"node": "p1", "type": "ADD", "key": "A", "delta": -50}, {"node": "p2", "type": "ADD", "key": "B", "delta": 50}], "ts": 1796736672.183}
+{"tx": 4, "state": "DECIDED", "decision": true, "ts": 1796736674.517}
+{"tx": 4, "state": "DONE", "result": {"ok": true, "decision": true}, "ts": 1796736674.542}

@@ -1,0 +1,10 @@
+21:31:04.505 [p2] 恢复完成: phase={} db={'B': 100}
+21:31:04.506 [p2] 参与者 p2 启动, 监听 127.0.0.1:9002 failpoint='after_prepare_log'
+21:31:05.462 [p2] prepare tx=3 预执行通过 (ok), WAL 写入 PREPARED
+21:31:05.462 [p2] FAILPOINT: 在 after_prepare_log 处注入崩溃, 进程立即退出
+21:31:06.382 [p2] 恢复: tx=3 处于 PREPARED 且无最终决定, 阻塞等待协调者重发决定 (2PC 阻塞场景)
+21:31:06.382 [p2] 恢复完成: phase={3: 'PREPARED'} db={'B': 100}
+21:31:06.383 [p2] 参与者 p2 启动, 监听 127.0.0.1:9002 failpoint=''
+21:31:06.793 [p2] prepare tx=3 重复请求, 直接返回缓存投票 True
+21:31:06.841 [p2] commit tx=3 decision=True, WAL 写入 COMMITTED
+21:31:06.843 [p2] commit tx=3 数据落盘 db={'B': 150}

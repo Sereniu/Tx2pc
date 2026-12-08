@@ -1,0 +1,2 @@
+{"tx": 6, "state": "PREPARED", "ops": [{"node": "p1", "type": "ADD", "key": "A", "delta": -50}], "writes": {"A": 50}, "reads": {}, "ts": 1796736688.362}
+{"tx": 6, "state": "COMMITTED", "ts": 1796736688.393}
