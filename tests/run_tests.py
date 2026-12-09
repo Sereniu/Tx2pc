@@ -804,35 +804,73 @@ def t19a_deadlock_undetected():
 
 
 def t19b_deadlock_detected():
-    """同一死锁, 开启检测 => 协调者发现环, 选环上最大 id(tx192)为受害者,
-    cancel 使其 prepare 返回 No -> 按既有 ABORT 路径回滚 -> 释放锁 -> tx191 完成。"""
+    """同一死锁, 开启 CMH 探针检测(参与者侧) => 阻塞事务超时后发起探针,
+    沿等待边跨节点转发, 回到发起者判定成环; 双检通过后按成本函数选受害者
+    (tx191/tx192 写集相同 -> 并列取最年轻 tx192), cancel 使其 prepare 返回 No
+    -> 按既有 ABORT 路径回滚 -> 释放锁 -> tx191 完成。"""
     env = Env("t19b")
     try:
         for pid in ("p1", "p2"):
             env.start_p(pid, extra=["--lock-mode", "blocking",
                                     "--lock-timeout", "30",
-                                    "--lock-delay", "1.2"])
-        env.start_c(extra=["--deadlock-detect", "on"])
+                                    "--lock-delay", "1.2",
+                                    "--probe-detect", "on",
+                                    "--probe-timeout", "0.6",
+                                    "--peers", "p1:19001,p2:19002"])
+        env.start_c(extra=["--deadlock-detect", "off"])   # 关掉集中式, 只靠探针
         submit_pair([(191, XFER_AB), (192, XFER_BA)])
         ok = wait_until(lambda: len(make_proxy("127.0.0.1", C_PORT)
                                     .get_state()["result"]) == 2, 40)
         res = make_proxy("127.0.0.1", C_PORT).get_state()["result"]
-        ok = ok and res.get("191", {}).get("decision") is True
-        ok = ok and res.get("192", {}).get("decision") is False   # 被选中为受害者
-        ok = ok and wait_until(lambda: env.dbs() == {"p1": {"A": 50},
-                                                     "p2": {"B": 150}}, 10)
-        lg = env.log_text("coord")
-        ok = ok and "检测到死锁环" in lg and "选择受害者" in lg
-        ok = ok and any(f.startswith("waitfor-") for f in
-                        os.listdir(os.path.join(env.dir, "coord")))
+        d191 = res.get("191", {}).get("decision")
+        d192 = res.get("192", {}).get("decision")
+        # 成本函数按"写入/持锁/年龄"选受害者, 结果与两笔的相对启动时刻有关:
+        # 因此不断言"哪一笔死", 只断言"恰好死一笔且另一笔完成", 再按存活者推导终值。
+        ok = ok and {d191, d192} == {True, False}
+        victim = 191 if d191 is False else 192
+        survivor = 192 if victim == 191 else 191
+        want_db = ({"p1": {"A": 50}, "p2": {"B": 150}} if survivor == 191
+                   else {"p1": {"A": 130}, "p2": {"B": 70}})
+        ok = ok and wait_until(lambda: env.dbs() == want_db, 10)
+        lg = env.log_text("p1") + env.log_text("p2")
+        for kw in ("发起探针", "转发探针", "环路确认", "成本矩阵", "选中受害者"):
+            ok = ok and kw in lg
+        # 两个节点可能同时检测到同一个环: 先到者取消受害者, 后到者的双检会发现
+        # 边已消失并正确判为"幽灵死锁"放弃——这是期望行为, 不是误杀。
+        if "双检未通过" in lg:
+            ok = ok and "放弃" in lg
         errs = []
         ok = ok and env.check_atomic([191, 192], errs,
-                                     expect={191: "COMMIT", 192: "ABORT"},
+                                     expect={191: "COMMIT" if d191 else "ABORT",
+                                             192: "COMMIT" if d192 else "ABORT"},
                                      data_layer=False)
-        report("T19b 交叉等待+检测on->成环/选受害者/回滚后另一笔完成", ok,
-               "res=%s %s" % (res, errs))
+        report("T19b CMH探针: 成环/双检/成本选受害者/回滚后另一笔完成", ok,
+               "victim=%s survivor=%s %s" % (victim, survivor, errs))
     finally:
         env.stop_all()
+
+
+def t20_phantom_double_check():
+    """幽灵死锁防御的单元测试(不起进程): 双检发现任一边已消失/换代则放弃判定。"""
+    from probe import verify_edges, choose_victim
+    edges = [[192, 191, 7], [191, 192, 8]]
+    alive = {(192, 191, 7): True, (191, 192, 8): True}
+    ok = verify_edges(edges, lambda u, v, ve: alive[(u, v, ve)]) is True
+    # 边消失 => 幽灵
+    alive2 = {(192, 191, 7): True, (191, 192, 8): False}
+    ok = ok and verify_edges(edges, lambda u, v, ve: alive2[(u, v, ve)]) is False
+    # 版本换代(边被重建) => 也判幽灵
+    stale = lambda u, v, ve, m={(192, 191, 7): True, (191, 192, 8): True}: \
+        m[(u, v, ve)] and ve == 7
+    ok = ok and verify_edges(edges, stale) is False
+    # 成本函数: 写入少者优先; 并列取最年轻(最大 id)
+    infos = {1: {"writes": 3, "locks": 1, "age": 2.0},
+             2: {"writes": 1, "locks": 1, "age": 1.0}}
+    ok = ok and choose_victim(infos) == 2
+    infos2 = {5: {"writes": 2, "locks": 1, "age": 3.0},
+              9: {"writes": 2, "locks": 1, "age": 1.0}}
+    ok = ok and choose_victim(infos2) == 9
+    report("T20 幽灵死锁双检+成本选受害者(单元)", ok, "")
 
 
 ALL = [("T1", t1_all_yes),
@@ -854,7 +892,8 @@ ALL = [("T1", t1_all_yes),
        ("T17", t17_nowait_conflict),
        ("T18", t18_blocking_serialize),
        ("T19a", t19a_deadlock_undetected),
-       ("T19b", t19b_deadlock_detected)]
+       ("T19b", t19b_deadlock_detected),
+       ("T20", t20_phantom_double_check)]
 
 
 def main():

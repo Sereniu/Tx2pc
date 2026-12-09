@@ -32,12 +32,16 @@ def build_waitfor(lock_reports, wait_reports):
         for p, locks in lock_reports:
             if p == pid:
                 for key, tx, mode in locks:
-                    held[key] = (int(tx), mode)
-        for tx, key in waits:
-            tx = int(tx)
-            h = held.get(key)
-            if h and h[0] != tx:
-                edges.setdefault(tx, {})[h[0]] = "等 %s@%s" % (key, pid)
+                    held.setdefault(key, []).append((int(tx), mode))
+        for row in waits:
+            # waits 行: [tx, key] (旧) 或 [tx, key, holder, ver] (带版本)
+            tx, key = int(row[0]), row[1]
+            holder = int(row[2]) if len(row) > 2 else None
+            if holder is None:
+                cands = held.get(key) or []
+                holder = cands[0][0] if cands else None
+            if holder is not None and holder != tx:
+                edges.setdefault(tx, {})[holder] = "等 %s@%s" % (key, pid)
     lines = ["graph LR"]
     for a, outs in edges.items():
         for b, lab in outs.items():

@@ -35,6 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import (WAL, Failpoint, fmt_tx, load_json, pre_execute,  # noqa: E402
                     save_json_atomic, setup_logger)
 from lockmgr import LockManager  # noqa: E402
+from probe import ProbeDetector  # noqa: E402
 
 
 def role_label(pid):
@@ -75,7 +76,8 @@ def need_modes(ops):
 class Participant:
     def __init__(self, pid, port, datadir, failpoint, init=None,
                  flush_interval=0.5, lock_mode="nowait", lock_timeout=5.0,
-                 lock_delay=0.0):
+                 lock_delay=0.0, probe=False, probe_timeout=0.6,
+                 peers=None, probe_hop=8):
         self.pid = pid
         self.port = port
         self.datadir = datadir
@@ -98,6 +100,15 @@ class Participant:
         # ---- 锁表(进程级, 全部 handler 共享; 逻辑见 lockmgr.py) ----
         self.lock_delay = lock_delay
         self.lm = LockManager(lock_mode, lock_timeout, self.log, self.tag)
+        # ---- CMH 探针检测(加分项4; 逻辑见 probe.py) ----
+        self.start_ts = {}   # tx -> 首次出现时间(受害者年龄)
+        self.pd = None
+        if probe:
+            port_of = dict(peers or [])
+            port_of[pid] = port
+            self.pd = ProbeDetector(pid, port_of, self.lm, self.log, self.tag,
+                                    probe_timeout, probe_hop)
+            self.lm.on_wait = self.pd.on_wait
         self._recover()
         self._rebuild_locks()
         threading.Thread(target=self._page_cleaner, daemon=True).start()
@@ -114,7 +125,8 @@ class Participant:
             if st in ("PREPARED", "VOTED_NO"):
                 self.vote[tx] = {"vote": st == "PREPARED",
                                  "writes": rec.get("writes", {}),
-                                 "reads": rec.get("reads", {})}
+                                 "reads": rec.get("reads", {}),
+                                 "need": rec.get("need", {})}
         # 崩溃在 after_commit_log：WAL 已 COMMITTED 但 db 没落盘 -> 重放 writes
         for tx, st in self.phase.items():
             if st == "COMMITTED":
@@ -133,10 +145,17 @@ class Participant:
                       self.tag, self.phase or "无")
 
     def _rebuild_locks(self):
-        """恢复时按 WAL 里的 PREPARED 记录重建锁: 已准备好的事务继续持有其锁,
-        防止重启后其它事务趁隙改同一批 key。"""
-        held = {tx: list(self.vote.get(tx, {}).get("writes", {}))
-                for tx, st in self.phase.items() if st == "PREPARED"}
+        """恢复时按 WAL 的 PREPARED 记录重建锁: 已准备好的事务继续持有其锁,
+        并**保留原 S/X 模式**(老记录无 need 字段则默认 X)，避免恢复后并发度下降。"""
+        held = {}
+        for tx, st in self.phase.items():
+            if st != "PREPARED":
+                continue
+            need = self.vote.get(tx, {}).get("need") or {}
+            if not need:
+                need = {k: "X" for k in
+                        self.vote.get(tx, {}).get("writes", {})}
+            held[tx] = need
         self.lm.rebuild(held)
 
     # -------------------------------------------------- 后台脏页刷盘
@@ -174,6 +193,8 @@ class Participant:
         self.fail.maybe("before_prepare_log", tx)  # 参考 case: 写 prepare 记录前崩
 
         need = need_modes(ops)
+        with self.mu:
+            self.start_ts.setdefault(tx, time.time())
         got, why = self.lm.acquire(tx, need)       # 先锁后读
         if got:
             self.log.info("%s加锁成功 %s (%s)", self.tag,
@@ -185,10 +206,12 @@ class Participant:
             else:
                 ok, writes, reads, reason = pre_execute(self.db, ops)
             st = "PREPARED" if ok else "VOTED_NO"
+            # need 一并落盘: 恢复时按原 S/X 模式重建锁
             self.wal.append({"tx": tx, "state": st, "ops": ops,
-                             "writes": writes, "reads": reads})
+                             "writes": writes, "reads": reads, "need": need})
             self.phase[tx] = st
-            self.vote[tx] = {"vote": ok, "writes": writes, "reads": reads}
+            self.vote[tx] = {"vote": ok, "writes": writes, "reads": reads,
+                             "need": need}
             self.log.info("%s预执行%s%s (%s)", self.tag,
                           "通过" if ok else "失败",
                           "" if ok else ": " + reason, fmt_tx(tx))
@@ -230,6 +253,8 @@ class Participant:
                 self.log.info("%s丢弃预执行结果, db 不变 (%s)",
                               self.tag, fmt_tx(tx))
             freed = self.lm.release(tx)
+            if self.pd:
+                self.pd.forget(tx)      # 释放即清探针去重标记(主清理手段)
             if freed:
                 self.log.info("%s释放锁 %s (%s)", self.tag,
                               ",".join(sorted(freed)), fmt_tx(tx))
@@ -240,6 +265,24 @@ class Participant:
         self.lm.cancel(tx)
         self.log.info("%s收到取消通知, 标记 %s 为受害者", self.tag, fmt_tx(tx))
         return True
+
+    # ------------------------------------------------ CMH 探针接口
+    def handle_probe(self, probe):
+        if not self.pd:
+            return False
+        self.pd.handle(probe)
+        return True
+
+    def is_still_waiting(self, waiter, holder, ver=None):
+        return self.lm.is_still_waiting(waiter, holder, ver)
+
+    def get_tx_info(self, tx):
+        """受害者成本函数取数: 已写入 key 数 / 持锁数 / 事务年龄。"""
+        with self.mu:
+            writes = len(self.vote.get(tx, {}).get("writes", {}))
+            age = time.time() - self.start_ts.get(tx, time.time())
+        return {"writes": writes, "locks": self.lm.lock_count(int(tx)),
+                "age": round(age, 3)}
 
     def get_locks(self):
         return self.lm.snapshot()[0]
@@ -296,18 +339,32 @@ def main():
                     help="持锁窗口内额外停留秒(测试用, 构造确定性交错)")
     ap.add_argument("--single-thread", action="store_true",
                     help="退回单线程 RPC(对照用, 默认多线程)")
+    ap.add_argument("--probe-detect", choices=["on", "off"], default="off",
+                    help="CMH 探针式死锁检测(加分项4); 与协调者集中式检测二选一")
+    ap.add_argument("--probe-timeout", type=float, default=0.6,
+                    help="等待超过该秒数后发起探针, 并周期性重发")
+    ap.add_argument("--probe-hop", type=int, default=8,
+                    help="探针跳数上限(工程防护, 超过即丢弃)")
+    ap.add_argument("--peers", default="p1:19001,p2:19002",
+                    help="全部参与者(含自身)的 id:port 列表, 用于探针广播")
     a = ap.parse_args()
 
+    peers = []
+    for item in a.peers.split(","):
+        n, pt = item.split(":")
+        peers.append((n, int(pt)))
     p = Participant(a.id, a.port, a.datadir, a.failpoint, a.init,
                     a.flush_interval, a.lock_mode, a.lock_timeout,
-                    a.lock_delay)
+                    a.lock_delay, a.probe_detect == "on", a.probe_timeout,
+                    peers, a.probe_hop)
     cls = ReuseXMLRPCServer if a.single_thread else ThreadedXMLRPCServer
     srv = cls(("127.0.0.1", a.port), logRequests=False)
     for name in ("ping", "prepare", "commit", "get_state", "apply_now",
-                 "get_locks", "get_waits", "cancel_tx"):
+                 "get_locks", "get_waits", "cancel_tx", "handle_probe",
+                 "is_still_waiting", "get_tx_info"):
         srv.register_function(getattr(p, name), name)
-    p.log.info("%s启动完成, 监听 127.0.0.1:%d, 锁模式=%s%s", p.tag, a.port,
-               a.lock_mode,
+    p.log.info("%s启动完成, 监听 127.0.0.1:%d, 锁模式=%s, 探针=%s%s", p.tag,
+               a.port, a.lock_mode, "on" if p.pd else "off",
                (", 故障注入点=" + a.failpoint) if a.failpoint else "")
     srv.serve_forever()
 

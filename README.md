@@ -11,20 +11,22 @@ XML-RPC 通信，WAL 持久化，故障注入与重启恢复，一键自动化�
 
 ```
 common.py        公共库: WAL / 故障注入 / 日志 / 幂等重试 RPC / 原子写盘 / 预执行语义 / DSL 解析
-lockmgr.py       参与者侧的进程级 per-key 锁表 (nowait|blocking, 全有或全无, 可被取消)
-waitfor.py       等待图构建 + 环检测 + 死锁检测器 (协调者后台线程, 加分项 4)
-coordinator.py   协调者进程 (端口 19000): 2PC 主流程 / 恢复续跑 / 死锁检测装配
+lockmgr.py       参与者侧的进程级 per-key 锁表 (S 可多持有者, 等待边带版本, 可被取消)
+probe.py         CMH 边缘追逐探针式分布式死锁检测 (suspect/propagation/cycle/双检/成本选受害者)
+waitfor.py       集中式等待图 + 环检测 (对照基线, --deadlock-detect central)
+coordinator.py   协调者进程 (端口 19000): 2PC 主流程 / 恢复续跑 / 集中式检测装配
 participant.py   参与者进程 (端口 19001 / 19002): 加锁->预执行->WAL->投票 / 提交-回滚 / 脏页刷盘
 main.py          客户端脚本 (提交事务, 同 tx_id 安全重试)
 naive.py         对照组: 无提交协议的本地多次写 (加分项 6 对照实验, 一次性进程)
-tests/run_tests.py  一键自动化测试 + 故障注入 (T1–T19b, 20 个场景)
+tests/run_tests.py  一键自动化测试 + 故障注入 (T1–T20, 21 个场景)
 docs/test_cases.md  测试用例规格 (分组/注入点/断言/事件时间线)
+docs/cmh_design.md  CMH 死锁检测设计、决策记录与实现说明
 scripts/         一键启动 / 停止脚本
 testrun/         测试运行产物 (每个场景的 WAL、db、日志、等待图)
 ```
 
-模块划分原则：**协议(2PC 状态机) / 并发控制(锁表) / 死锁检测(图论) / 存储(WAL+刷盘) 四者解耦**，
-`lockmgr.py` 与 `waitfor.py` 都不 import 协议代码，可单独测试与替换。
+模块划分原则：**协议(2PC 状态机) / 并发控制(锁表) / 死锁检测(探针、图论) / 存储(WAL+刷盘) 四者解耦**，
+`lockmgr.py`、`probe.py`、`waitfor.py` 都不 import 协议代码，可单独测试与替换。
 
 ## 一键启动 / 提交 / 停止
 
@@ -66,7 +68,12 @@ python tests/run_tests.py          # 全跑; 也可 python tests/run_tests.py T1
 | T17 同 key 冲突(nowait) | 默认 nowait | 一笔投 No、换新 tx_id 重试后无丢失更新 A=20 |
 | T18 同 key 冲突(blocking) | `--lock-mode blocking` | 后到者等待，串行化后两笔都提交 |
 | T19a 交叉等待死锁(检测off) | `--deadlock-detect off` | 双方挂起，等待图成环 192→191→192 |
-| T19b 同一死锁(检测on) | `--deadlock-detect on` | 成环→选受害者→cancel→ABORT，另一笔完成 |
+| T19b 交叉等待死锁(CMH探针) | 参与者 `--probe-detect on` | 发起/转发探针→环路确认→双检→成本选受害者→ABORT，另一笔完成 |
+| T20 幽灵双检+成本函数(单元) | 无进程 | 边消失/换代→判幽灵不杀；成本函数选写入少者、并列选最年轻 |
+
+**死锁检测两种模式**：默认 `probe`（CMH 探针，参与者协作）；`--deadlock-detect central`
+保留集中式轮询作为对照基线（tag `v1-central-deadlock`）。设计细节见
+[docs/cmh_design.md](docs/cmh_design.md)。
 
 每个场景结束都做**原子性不变量检查**：同一 tx 不允许一边 COMMITTED 一边 ABORTED。
 过程日志在 `testrun/<场景>/<节点>/<节点>.log`，可直接摘进报告。
