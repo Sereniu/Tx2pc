@@ -129,3 +129,34 @@
 **状态机与日志时机 → RPC 多进程骨架 → 持久化与重启恢复 → 故障注入与原子性测试 → 报告关键代码解释 → 加分项（并发 → 对比实验 → 细分故障 → 2PL/时间戳 → 3PC → 复制协调者）→ 收尾。**
 
 其中**阶段 1 和阶段 3 是最容易出机制错误的地方**（日志写入时机、恢复遗漏、幂等），建议多花时间；加分项放在基础分和测试分拿稳之后再做，避免“基础功能跑不通、加分项写一堆”的失分情况。
+
+---
+
+## 附录：测试用例清单（编号与 tests/run_tests.py、docs/test_cases.md 一致）
+
+一键运行：`python tests/run_tests.py`（12 场景全跑，可按 `T1`…`T12` 单选）；
+每场景的进程日志与 WAL 在 `testrun/<场景>/<节点>/` 下，可直接摘录。
+**A0 横切断言（三断言：数据层→决策层→状态与数值层）**：每个场景先 `env.snap(tx)` 抓事务前
+快照，末尾调用 `check_atomic(txs, log, expect)`——断言 1 数据层：相对快照发生变化的参与者
+集合必须是空集或全部写参与者，否则即部分更新（作业第 9 条，且该层不依赖 WAL、同词汇适用于
+对照组）；断言 2 决策层：双方 WAL 终态全员一致，禁止 COMMITTED 与 ABORTED 分裂；断言 3 状态
+与数值层：状态严格符合场景期望（COMMIT/ABORT/BLOCKED，中间态仅阻塞场景合法），且磁盘
+db.json 严格匹配（提交=等于 WAL 后像并等异步刷盘收敛；中止/阻塞=等于事务前快照）。
+
+| 编号 | 名称 | 具体描述 |
+|---|---|---|
+| T1 | 全Yes正常提交 | 提交跨节点转账 `p1:A-50;p2:B+50`，全票 Yes 后广播 Commit，验证两参与者 COMMITTED、db 更新、协调者日志顺序（投票→DECIDED→广播） |
+| T2 | 至少一方No全回滚 | 超额转账使 p1 预执行失败投 No，验证全部 ABORTED、db 一字不动 |
+| T3 | 同tx_id重复提交 | 同一事务连续提交两次，验证协调者返回缓存结果、只扣款一次（幂等去重表） |
+| T4 | 写PREPARED日志后回投票前崩 | p2 带 `after_prepare_log` 猝死；重启后恢复 PREPARED、对协调者重试的 prepare 返回缓存投票，最终全 COMMIT |
+| T5 | PREPARED后被外部kill（先重启参与者） | 协调者冻在 `before_decision_log` 时从 OS 层 kill 已投票的 p2；先重启 p2（停 PREPARED 并打阻塞日志）再重启协调者，验证恢复一致 |
+| T6 | 反序重启（先协调者后参与者） | 同 T5 故障但先重启协调者（恢复线程在 prepare 重试中等 p2）、后重启 p2，验证终态与正序一致（重启顺序只影响活性不影响安全性） |
+| T7 | 写COMMITTED日志后改内存前崩 | p2 带 `after_commit_log` 猝死；重启后恢复触发 Redo，重放 WAL 后像补齐内存与磁盘 |
+| T8 | ACK后脏页刷盘前崩 | p2 以 `--flush-interval 30` 制造“内存已新、磁盘仍旧”窗口，submit 返回后 kill；验证磁盘滞后事实与恢复 redo 补齐（提交点=WAL fsync 的证据） |
+| T9 | 收齐投票后写决定前崩 | 协调者带 `before_decision_log` 猝死（WAL 仅 PREPARING）；重启后重发 prepare（缓存投票）→ 写决定 → 广播，全 COMMIT |
+| T10 | 写决定后广播前崩 | 协调者带 `after_decision_log` 猝死（WAL 有 DECIDED）；重启后按日志决定补发 commit/abort，全 COMMIT |
+| T11 | 广播一半崩（p1已通知p2未） | 协调者带 `after_first_commit_rpc` 猝死；断言 p1 已 COMMITTED、p2 仍 PREPARED；重启后补发，p1 重复 commit 被幂等拦截（“重复 commit 请求”日志），终态一致（加分项 7） |
+| T12 | 阻塞复现（协调者不复活） | 协调者崩后保持死亡；重启 p1 后其停 PREPARED 无限等待，日志留 `[提示] 2PC 阻塞发生…` 证据，观察窗内状态不变 |
+| T13 | naive 顺序直写中间崩（对照组） | 无协议基线 naive.py 在写完 p1、没写 p2 时猝死；断言部分更新（总量 150≠200）且重启参与者后脏状态原样保留、不可恢复 |
+| T14 | 2PC 同类崩溃总量守恒（实验组） | 协调者猝死（`before_decision_log`）后重启，恢复全 COMMITTED 且 A+B=200 守恒，与 T13 对照 |
+| T15 | 成本对照 | 两模式各跑 5 笔无故障事务，统计延迟/WAL 条数/刷盘次数/RPC 轮数，输出 markdown 表（testrun/t15/cost.md） |

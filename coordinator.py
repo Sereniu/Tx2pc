@@ -1,8 +1,7 @@
-# -*- coding: utf-8 -*-
 """
 coordinator.py —— 事务协调者进程（2PC 的 coordinator 端）
 
-流程（参考实现 client.go runCurTxn 的等价物，但搬进独立进程）：
+流程：
     submit(tx, ops)
       -> WAL 写 PREPARING(带 ops, 供恢复时重发 prepare)
       -> 向每个参与者发 prepare, 收投票 (失败无限重试, prepare 幂等)
@@ -16,7 +15,6 @@ coordinator.py —— 事务协调者进程（2PC 的 coordinator 端）
 恢复（作业第 7 条）：启动时重放 WAL，对未完结的 tx 起后台线程续跑：
     只有 PREPARING        -> 重发 prepare(参与者返回缓存投票) 后继续走完
     PREPARING+DECIDED     -> 按日志里的决定重发 commit/abort
-这正是参考报告里"coordinator 重启后按日志重发"的行为。
 
 用法:
     python coordinator.py --port 9000 --datadir data/coord \
@@ -31,7 +29,8 @@ import time
 from xmlrpc.server import SimpleXMLRPCServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from common import WAL, Failpoint, make_proxy, rpc_call, setup_logger  # noqa: E402
+from common import (WAL, Failpoint, fmt_tx, make_proxy, ops_brief,  # noqa: E402
+                    rpc_call, setup_logger)
 
 RETRY_DEADLINE = 60.0  # 单个 RPC 的重试截止时间(秒)：覆盖测试里"重启进程"的窗口
 
@@ -43,8 +42,9 @@ class Coordinator:
         self.participants = participants  # [(name, port), ...]
         os.makedirs(datadir, exist_ok=True)
         self.log = setup_logger("coord", os.path.join(datadir, "coord.log"))
+        self.tag = "[Coordinator] "
         self.wal = WAL(os.path.join(datadir, "coord.wal"))
-        self.fail = Failpoint(failpoint, self.log)
+        self.fail = Failpoint(failpoint, self.log, "Coordinator")
         self.mu = threading.Lock()
         self.ops_of = {}    # tx -> ops
         self.decision = {}  # tx -> bool
@@ -66,7 +66,8 @@ class Coordinator:
                 self.result[tx] = rec.get("result", {"ok": True})
                 unfinished.pop(tx, None)
         for tx, st in unfinished.items():
-            self.log.info("恢复: tx=%s 停在 %s, 后台续跑", tx, st)
+            self.log.info("%s恢复: 事务停在 %s, 后台续跑 (%s)",
+                          self.tag, st, fmt_tx(tx))
             threading.Thread(target=self._finish, args=(tx, st),
                              daemon=True).start()
 
@@ -92,14 +93,18 @@ class Coordinator:
         """客户端入口。同 tx_id 重复提交 => 返回缓存结果, 绝不重复执行。"""
         with self.mu:
             if tx in self.result:
-                self.log.info("submit tx=%s 重复提交, 返回缓存结果 %s",
-                              tx, self.result[tx])
+                self.log.info("%s重复提交, 返回缓存结果: %s (%s)", self.tag,
+                              "COMMIT" if self.result[tx].get("decision")
+                              else "ABORT", fmt_tx(tx))
                 return self.result[tx]
             if tx in self.ops_of:
-                self.log.info("submit tx=%s 正在恢复/执行中, 请稍后重试", tx)
+                self.log.info("%s事务正在恢复/执行中, 请稍后重试 (%s)",
+                              self.tag, fmt_tx(tx))
                 return {"ok": False, "err": "in progress"}
             self.ops_of[tx] = ops
             self.wal.append({"tx": tx, "state": "PREPARING", "ops": ops})
+        self.log.info("%s收到客户端提交事务: %s (%s)",
+                      self.tag, ops_brief(ops), fmt_tx(tx))
         self._run_from_prepare(tx)
         with self.mu:
             return self.result.get(tx, {"ok": False, "err": "failed"})
@@ -107,40 +112,48 @@ class Coordinator:
     # -------------------------------------------------- 2PC 主流程
     def _run_from_prepare(self, tx):
         ops = self.ops_of[tx]
-        self.log.info("tx=%s 阶段一: 向 %s 发 prepare", tx,
-                      [n for n, _ in self.participants])
+        self.log.info("%s阶段一: 向所有参与者发 Prepare (%s)",
+                      self.tag, fmt_tx(tx))
         votes = {}
         names = [n for n, _ in self.participants]
         dropped = [op for op in ops if op.get("node") not in names]
         if dropped:
-            self.log.warning("tx=%s 忽略无归属节点的操作 %s", tx, dropped)
+            self.log.warning("%s忽略无归属节点的操作: %s (%s)",
+                             self.tag, ops_brief(dropped), fmt_tx(tx))
         for name, port in self.participants:
-            # 路由: 每个参与者只收 node==自己 的子操作(转账= p1 扣款 + p2 加款)
+            # 路由: 每个参与者只收 node==自己 的子操作
             sub = [op for op in ops if op.get("node") == name]
             r = rpc_call(make_proxy("127.0.0.1", port), "prepare", (tx, sub),
-                         time.time() + RETRY_DEADLINE, self.log)
+                         time.time() + RETRY_DEADLINE, self.log,
+                         ctx="%s%s->%s " % (self.tag, fmt_tx(tx), name))
             votes[name] = r
         decision = all(v["vote"] for v in votes.values())
         with self.mu:
             self.decision[tx] = decision
-        self.log.info("tx=%s 投票=%s => 决定=%s",
-                      tx, {k: v["vote"] for k, v in votes.items()},
-                      "COMMIT" if decision else "ABORT")
-        self.fail.maybe("before_decision_log")   # 作业场景: 发最终决定前崩(未写盘)
+        self.log.info("%s收齐投票: %s => 决定 %s (%s)", self.tag,
+                      ", ".join("%s=%s" % (n, "Yes" if v["vote"] else "No")
+                                for n, v in votes.items()),
+                      "COMMIT" if decision else "ABORT", fmt_tx(tx))
+        self.fail.maybe("before_decision_log", tx)  # 作业场景: 发最终决定前崩(未写盘)
         self.wal.append({"tx": tx, "state": "DECIDED", "decision": decision})
-        self.log.info("tx=%s 决定已写 WAL, 阶段二广播", tx)
-        self.fail.maybe("after_decision_log")    # 作业场景: 写盘后、广播前崩
+        self.log.info("%s写入 WAL 日志: DECIDED=%s (%s)", self.tag,
+                      "COMMIT" if decision else "ABORT", fmt_tx(tx))
+        self.fail.maybe("after_decision_log", tx)   # 作业场景: 写盘后、广播前崩
         self._broadcast(tx, decision)
 
     def _broadcast(self, tx, decision):
+        self.log.info("%s阶段二: 广播 %s (%s)", self.tag,
+                      "Commit" if decision else "Abort", fmt_tx(tx))
         for name, port in self.participants:
             rpc_call(make_proxy("127.0.0.1", port), "commit", (tx, decision),
-                     time.time() + RETRY_DEADLINE, self.log)
+                     time.time() + RETRY_DEADLINE, self.log,
+                     ctx="%s%s->%s " % (self.tag, fmt_tx(tx), name))
         with self.mu:
             self.result[tx] = {"ok": True, "decision": decision}
             self.wal.append({"tx": tx, "state": "DONE",
                              "result": self.result[tx]})
-        self.log.info("tx=%s 完成, decision=%s", tx, decision)
+        self.log.info("%s事务完成: %s (%s)", self.tag,
+                      "COMMIT" if decision else "ABORT", fmt_tx(tx))
 
 
 class ReuseXMLRPCServer(SimpleXMLRPCServer):
@@ -164,8 +177,9 @@ def main():
     srv = ReuseXMLRPCServer(("127.0.0.1", a.port), logRequests=False)
     for name in ("ping", "submit", "get_state"):
         srv.register_function(getattr(c, name), name)
-    c.log.info("协调者启动, 监听 127.0.0.1:%d, 参与者=%s, failpoint=%r",
-               a.port, parts, a.failpoint)
+    c.log.info("%s启动完成, 监听 127.0.0.1:%d, 参与者=%s%s", c.tag, a.port,
+               [n for n, _ in parts],
+               (", 故障注入点=" + a.failpoint) if a.failpoint else "")
     srv.serve_forever()
 
 

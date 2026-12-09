@@ -13,7 +13,8 @@ XML-RPC 通信，WAL 持久化，故障注入与重启恢复，一键自动化�
 common.py        公共库: WAL / 故障注入 / 幂等重试 RPC / 原子写盘 / 预执行语义
 coordinator.py   协调者进程 (端口 9000)
 participant.py   参与者进程 (端口 9001 / 9002)
-mian.py          客户端脚本 (提交事务, 同 tx_id 安全重试)
+main.py          客户端脚本 (提交事务, 同 tx_id 安全重试)
+naive.py         对照组: 无提交协议的本地多次写 (加分项 6 对照实验, 一次性进程)
 tests/run_tests.py  一键自动化测试 + 故障注入 (T1–T6, 8 个场景)
 scripts/         一键启动 / 停止脚本
 testrun/         测试运行产物 (每个场景的 WAL、db、日志)
@@ -23,8 +24,8 @@ testrun/         测试运行产物 (每个场景的 WAL、db、日志)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/start_all.ps1     # 起 3 个进程, 数据在 data/
-python mian.py --tx 1 --ops '[{"node":"p1","type":"ADD","key":"A","delta":-50},{"node":"p2","type":"ADD","key":"B","delta":50}]'
-python mian.py --tx 1 --ops '[...同上...]'                          # 同 tx_id 再交 => 幂等返回缓存结果
+python main.py --tx 1 --ops "p1:A-50;p2:B+50"
+python main.py --tx 1 --ops "p1:A-50;p2:B+50"   # 同 tx_id 再交 => 幂等返回缓存结果
 powershell -ExecutionPolicy Bypass -File scripts/stop_all.ps1
 ```
 
@@ -40,14 +41,21 @@ python tests/run_tests.py          # 全跑; 也可 python tests/run_tests.py T1
 
 | 场景 | 注入点 | 预期 |
 |---|---|---|
-| T1 全 Yes | 无 | 全部 COMMITTED，db 更新 |
-| T2 有 No | p1 透支 | 全部 ABORTED，db 不变 |
-| T3a 参与者崩 | `after_prepare_log`（写 prepare 日志后、回投票前） | 重启后恢复 PREPARED 并返回缓存投票，最终一致 |
-| T3b 参与者被 kill | 协调者冻在 `before_decision_log` 时外部 kill 已投票的 p2 | 先重启 p2（停在 PREPARED）再重启协调者，最终一致 |
-| T4a 协调者崩 | `before_decision_log`（收齐投票、写决定前） | 重启后重发 prepare → 决定 → 广播 |
-| T4b 协调者崩 | `after_decision_log`（写决定后、广播前） | 重启后按 WAL 里的决定重发 commit/abort |
-| T5 阻塞复现 | T4b 崩后**不**重启协调者，且重启参与者 | 参与者恢复后停在 PREPARED 无限等待（日志留证） |
-| T6 重复提交 | 同 tx_id 提交两次 | 只执行一次，不重复扣款 |
+| T1 全Yes正常提交 | 无 | 全部 COMMITTED，db 更新 |
+| T2 至少一方No全回滚 | 无（透支预执行失败） | 全部 ABORTED，db 不变 |
+| T3 同tx_id重复提交 | 无 | 返回缓存结果，只扣一次 |
+| T4 写PREPARED日志后回投票前崩 | `after_prepare_log` | 重启后返回缓存投票，最终一致 |
+| T5 PREPARED后被外部kill（先重启参与者） | OS kill + 协调者冻在 `before_decision_log` | 最终一致 |
+| T6 反序重启（先协调者后参与者） | 同 T5 | 终态同正序（顺序无关） |
+| T7 写COMMITTED日志后改内存前崩 | `after_commit_log` | 恢复 Redo 补齐 |
+| T8 ACK后脏页刷盘前崩 | `--flush-interval 30` + kill | 磁盘滞后、恢复 redo 补齐内存与磁盘 |
+| T9 收齐投票后写决定前崩 | `before_decision_log` | 重启按 WAL 续跑 |
+| T10 写决定后广播前崩 | `after_decision_log` | 重启按 WAL 重发 |
+| T11 广播一半崩（p1已通知p2未） | `after_first_commit_rpc` | 补发 + p1 幂等拦截（加分项 7） |
+| T12 阻塞复现（协调者不复活） | 崩后不重启 | 参与者停 PREPARED 无限等待 + `[提示]` 日志 |
+| T13 naive 直写中间崩（对照组） | naive.py `--failpoint after_first_apply` | 部分更新（总量 150≠200）且重启后不可恢复 |
+| T14 2PC 同类崩溃（实验组） | `before_decision_log` | 总量守恒 200，恢复一致 |
+| T15 成本对照 | 无 | 延迟/WAL/刷盘/RPC 轮数对照表（testrun/t15/cost.md） |
 
 每个场景结束都做**原子性不变量检查**：同一 tx 不允许一边 COMMITTED 一边 ABORTED。
 过程日志在 `testrun/<场景>/<节点>/<节点>.log`，可直接摘进报告。
@@ -61,16 +69,29 @@ python tests/run_tests.py          # 全跑; 也可 python tests/run_tests.py T1
 | `before_prepare_log` / `after_prepare_log` | 参与者 | Server Case 1 / Case 2 |
 | `before_commit_log` / `after_commit_log` | 参与者 | Server Case 4 / Case 4 之后 |
 | `before_decision_log` / `after_decision_log` | 协调者 | Client Case 1 类比 / 写盘后崩 |
+| `after_first_commit_rpc` | 协调者 | 广播中第一个参与者 ACK 后（加分项 7 / T11） |
+| `after_first_apply` | naive 写手 | 两次顺序直写之间（加分项 6 / T13） |
+
+对照组手动复现：
+```powershell
+python naive.py --ops "p1:A-50;p2:B+50" --failpoint after_first_apply   # 写到一半崩
+```
 
 ## 核心机制（报告"关键代码解释"素材）
+
+**日志格式**：`[角色名] 动作 (tx-xxx)`，如 `[Coordinator] 收到客户端提交事务: p1:A-50;p2:B+50 (tx-001)`、
+`[Participant-1] 写入 WAL 日志: PREPARED (tx-001)`；崩溃行前缀 `[故障注入]`，
+阻塞提醒前缀 `[提示]`；单行只携带新信息、不重复。可直接摘进报告。
 
 **写盘顺序（日志先行，顺序不能反）**
 - 参与者 prepare：预执行（只算不写）→ `WAL.append(PREPARED/VOTED_NO)` + fsync → 回投票
   （[participant.py](participant.py) `prepare()`）
 - 协调者：收齐投票 → `WAL.append(DECIDED)` + fsync → 广播 commit/abort
   （[coordinator.py](coordinator.py) `_run_from_prepare()`）
-- 参与者 commit：`WAL.append(COMMITTED/ABORTED)` + fsync → 才把预执行的新值落 `db.json`
-  （写临时文件 + `os.replace` 原子替换）
+- 参与者 commit：`WAL.append(COMMITTED/ABORTED)` + fsync（**提交点**）→ 后像同步应用
+  到内存页并标 dirty → 回 ACK → 后台 page cleaner 线程（`--flush-interval`，默认 0.5s）
+  异步把 db.json 刷盘（写临时文件 + `os.replace` 原子替换）。日志是唯一事实源，
+  数据文件只是可滞后的物化视图（对应 InnoDB page cleaner / PG background writer）
 
 **幂等**：所有 handler 入口先查 `self.phase[tx]`，已处理直接返回缓存结果
 （参考实现 `detectDup` 的等价物）；协调者 `submit` 对已完结 tx 返回缓存结果。

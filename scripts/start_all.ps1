@@ -33,4 +33,4 @@ Set-Content -Path (Join-Path $dd "pids.txt") -Value ($pids -join "`n")
 Start-Sleep -Seconds 2
 Write-Host "started: coordinator 9000, participants 9001/9002; pids in $dd\pids.txt"
 Write-Host 'submit example:'
-Write-Host '  python mian.py --tx 1 --ops "p1:A-50;p2:B+50"'
+Write-Host '  python main.py --tx 1 --ops "p1:A-50;p2:B+50"'
