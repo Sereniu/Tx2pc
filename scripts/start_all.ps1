@@ -21,16 +21,16 @@ foreach ($n in @("p1", "p2", "coord")) {
 }
 # initial balances are created by participant itself (--init), never overwritten
 
-$pids += Start-Node @("participant.py", "--id", "p1", "--port", "9001",
+$pids += Start-Node @("participant.py", "--id", "p1", "--port", "19001",
     "--datadir", (Join-Path $dd "p1"), "--init", "A=100") "p1"
-$pids += Start-Node @("participant.py", "--id", "p2", "--port", "9002",
+$pids += Start-Node @("participant.py", "--id", "p2", "--port", "19002",
     "--datadir", (Join-Path $dd "p2"), "--init", "B=100") "p2"
-$pids += Start-Node @("coordinator.py", "--port", "9000",
+$pids += Start-Node @("coordinator.py", "--port", "19000",
     "--datadir", (Join-Path $dd "coord"),
-    "--participants", "p1:9001,p2:9002") "coord"
+    "--participants", "p1:19001,p2:19002") "coord"
 
 Set-Content -Path (Join-Path $dd "pids.txt") -Value ($pids -join "`n")
 Start-Sleep -Seconds 2
-Write-Host "started: coordinator 9000, participants 9001/9002; pids in $dd\pids.txt"
+Write-Host "started: coordinator 19000, participants 19001/19002; pids in $dd\pids.txt"
 Write-Host 'submit example:'
 Write-Host '  python main.py --tx 1 --ops "p1:A-50;p2:B+50"'

@@ -6,35 +6,35 @@ participant.py —— 资源管理参与者进程（2PC 的 subordinate 端）
     (未知) --prepare--> PREPARED(投Yes) / VOTED_NO(投No)
     PREPARED/VOTED_NO --commit--> COMMITTED / ABORTED
 
-写盘时机（作业第 5 条，顺序不能反）：
-    prepare : 预执行 -> 先写 WAL(PREPARED/VOTED_NO) -> 再回投票
-    commit  : 先写 WAL(COMMITTED/ABORTED)+fsync (=提交点)
-              -> 后像同步应用到*内存*页并标 dirty -> 回 ACK
-              -> 后台 page cleaner 线程异步把 dirty 的 db.json 刷盘
-              (对应 InnoDB page cleaner / PG background writer:
-               日志是唯一事实源, 数据文件只是可滞后的物化视图)
+并发控制（加分项 3 / 5）：进程级 per-key 锁表 + 严格两阶段锁
+    prepare : 先按 ops 顺序 **加锁**（ADD/PUT 排他 X, GET 共享 S）-> 预执行
+              -> 写 PREPARED 日志 -> 回投票        （先锁后读, 保证可串行化）
+    commit/abort : 写日志 -> 应用后像 -> **释放该 tx 的全部锁**
+              （锁持有到决定落盘为止 = strict 2PL, 避免级联回滚）
+    加锁是全有或全无：任一 key 冲突/预执行失败 => 释放已拿的锁
+    冲突策略 --lock-mode:
+        nowait  (默认) 立即投 No, 事务 abort, 客户端重试   —— 死锁不可能发生
+        blocking        阻塞等待(超时 --lock-timeout), 可被死锁检测取消
 
-幂等（作业第 8 条）：所有 handler 入口先查 self.phase，
-    已处理过的 tx 直接返回缓存结果（参考实现 detectDup 的等价物）。
-
-恢复（作业第 7 条）：启动时重放 WAL：
-    COMMITTED 但 db 未落盘(在 after_commit_log 处崩过) -> 重放 writes(幂等)
-    PREPARED 且无决定 -> 保持 prepared 干等协调者重发决定
-                        （这就是作业要求复现的 2PC 阻塞场景，会打日志）
+故障注入点见 common.Failpoint；另有 --lock-delay 用于确定性构造死锁交错。
 
 用法:
-    python participant.py --id p1 --port 9001 --datadir data/p1 [--failpoint X]
+    python participant.py --id p1 --port 9001 --datadir data/p1 \
+        [--failpoint X] [--lock-mode nowait|blocking] [--lock-timeout 5] [--lock-delay 0]
 """
 import argparse
 import json
 import os
+import socketserver
 import sys
 import threading
+import time
 from xmlrpc.server import SimpleXMLRPCServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import (WAL, Failpoint, fmt_tx, load_json, pre_execute,  # noqa: E402
                     save_json_atomic, setup_logger)
+from lockmgr import LockManager  # noqa: E402
 
 
 def role_label(pid):
@@ -60,9 +60,22 @@ def parse_init(s):
     return d
 
 
+def need_modes(ops):
+    """每个 key 需要的锁模式: ADD/PUT 排他 X, GET 共享 S。保持 ops 顺序(不排序:
+    排序加锁可以预防死锁, 但那正是 T19 要演示的场景, 故此处保留应用给定的顺序)。"""
+    need = {}
+    for op in ops:
+        k = op["key"]
+        m = "S" if op["type"] == "GET" else "X"
+        if need.get(k) != "X":
+            need[k] = m
+    return need
+
+
 class Participant:
     def __init__(self, pid, port, datadir, failpoint, init=None,
-                 flush_interval=0.5):
+                 flush_interval=0.5, lock_mode="nowait", lock_timeout=5.0,
+                 lock_delay=0.0):
         self.pid = pid
         self.port = port
         self.datadir = datadir
@@ -82,24 +95,16 @@ class Participant:
         self.dirty = False
         self._stop = threading.Event()
         self._flush_interval = flush_interval
+        # ---- 锁表(进程级, 全部 handler 共享; 逻辑见 lockmgr.py) ----
+        self.lock_delay = lock_delay
+        self.lm = LockManager(lock_mode, lock_timeout, self.log, self.tag)
         self._recover()
+        self._rebuild_locks()
         threading.Thread(target=self._page_cleaner, daemon=True).start()
 
-    # -------------------------------------------------- 后台脏页刷盘
-    def _page_cleaner(self):
-        """提交点已是 WAL fsync, 故数据文件可任意滞后:
-        本线程周期性把 dirty 的内存 db 物化到 db.json。"""
-        while not self._stop.is_set():
-            self._stop.wait(self._flush_interval)
-            self._flush_db()
-
-    def _flush_db(self):
-        with self.mu:
-            if not self.dirty:
-                return
-            save_json_atomic(self.dbpath, self.db)
-            self.dirty = False
-            self.log.info("%s脏页刷盘完成: db=%s", self.tag, self.db)
+    @property
+    def lock_mode(self):
+        return self.lm.mode
 
     # -------------------------------------------------- 恢复
     def _recover(self):
@@ -127,12 +132,38 @@ class Participant:
         self.log.info("%s恢复完成, 未尽事务状态: %s",
                       self.tag, self.phase or "无")
 
+    def _rebuild_locks(self):
+        """恢复时按 WAL 里的 PREPARED 记录重建锁: 已准备好的事务继续持有其锁,
+        防止重启后其它事务趁隙改同一批 key。"""
+        held = {tx: list(self.vote.get(tx, {}).get("writes", {}))
+                for tx, st in self.phase.items() if st == "PREPARED"}
+        self.lm.rebuild(held)
+
+    # -------------------------------------------------- 后台脏页刷盘
+    def _page_cleaner(self):
+        while not self._stop.is_set():
+            self._stop.wait(self._flush_interval)
+            self._flush_db()
+
+    def _flush_db(self):
+        with self.mu:
+            if not self.dirty:
+                return
+            try:
+                save_json_atomic(self.dbpath, self.db)
+            except Exception as e:  # noqa: BLE001 —— 刷盘失败不能杀死 page cleaner
+                self.log.warning("%s脏页刷盘失败(%s), 保持 dirty 下次重试",
+                                 self.tag, e.__class__.__name__)
+                return
+            self.dirty = False
+            self.log.info("%s脏页刷盘完成: db=%s", self.tag, self.db)
+
     # -------------------------------------------------- RPC handlers
     def ping(self):
         return "pong"
 
     def prepare(self, tx, ops):
-        """阶段一：预执行 + 写日志 + 投票。"""
+        """阶段一：加锁 -> 预执行 -> 写 PREPARED 日志 -> 回投票。"""
         with self.mu:
             if tx in self.phase:
                 v = self.vote[tx]
@@ -140,8 +171,19 @@ class Participant:
                               self.tag, "Yes" if v["vote"] else "No", fmt_tx(tx))
                 return {"vote": v["vote"], "writes": v["writes"],
                         "reads": v["reads"]}
-            self.fail.maybe("before_prepare_log", tx)  # 参考 case: 写 prepare 记录前崩
-            ok, writes, reads, reason = pre_execute(self.db, ops)
+        self.fail.maybe("before_prepare_log", tx)  # 参考 case: 写 prepare 记录前崩
+
+        need = need_modes(ops)
+        got, why = self.lm.acquire(tx, need)       # 先锁后读
+        if got:
+            self.log.info("%s加锁成功 %s (%s)", self.tag,
+                          ",".join(sorted(need)), fmt_tx(tx))
+
+        with self.mu:
+            if not got:
+                ok, writes, reads, reason = False, {}, {}, why
+            else:
+                ok, writes, reads, reason = pre_execute(self.db, ops)
             st = "PREPARED" if ok else "VOTED_NO"
             self.wal.append({"tx": tx, "state": st, "ops": ops,
                              "writes": writes, "reads": reads})
@@ -151,11 +193,17 @@ class Participant:
                           "通过" if ok else "失败",
                           "" if ok else ": " + reason, fmt_tx(tx))
             self.log.info("%s写入 WAL 日志: %s (%s)", self.tag, st, fmt_tx(tx))
-            self.fail.maybe("after_prepare_log", tx)   # 参考 case: 写盘后、回投票前崩
-            return {"vote": ok, "writes": writes, "reads": reads}
+            if not ok and got:
+                self.lm.release(tx)    # 预执行失败: 释放已拿的锁, 避免锁泄漏
+                self.log.info("%s已释放该事务占用的锁 (%s)", self.tag, fmt_tx(tx))
+        self.fail.maybe("after_prepare_log", tx)   # 参考 case: 写盘后、回投票前崩
+        if ok and self.lock_delay and need:
+            # 仅用于测试: 持锁窗口内停留, 便于确定性构造冲突/死锁交错
+            time.sleep(self.lock_delay)
+        return {"vote": ok, "writes": writes, "reads": reads}
 
     def commit(self, tx, decision):
-        """阶段二：先写决定日志，再(若 commit)把预执行结果落库。"""
+        """阶段二：先写决定日志，再(若 commit)应用后像，最后释放锁。"""
         with self.mu:
             st = self.phase.get(tx)
             if st in ("COMMITTED", "ABORTED"):
@@ -175,23 +223,40 @@ class Participant:
             if decision:
                 for k, v in self.vote[tx]["writes"].items():
                     self.db[k] = v
-                self.dirty = True   # 内存页已改; 刷盘交给后台线程, 可滞后
+                self.dirty = True
                 self.log.info("%s后像已应用内存页, dirty 待后台刷盘 (%s)",
                               self.tag, fmt_tx(tx))
             else:
                 self.log.info("%s丢弃预执行结果, db 不变 (%s)",
                               self.tag, fmt_tx(tx))
+            freed = self.lm.release(tx)
+            if freed:
+                self.log.info("%s释放锁 %s (%s)", self.tag,
+                              ",".join(sorted(freed)), fmt_tx(tx))
             return {"ok": True, "state": new}
+
+    def cancel_tx(self, tx):
+        """死锁检测选中受害者后调用: 让其阻塞中的 prepare 立即返回 No。"""
+        self.lm.cancel(tx)
+        self.log.info("%s收到取消通知, 标记 %s 为受害者", self.tag, fmt_tx(tx))
+        return True
+
+    def get_locks(self):
+        return self.lm.snapshot()[0]
+
+    def get_waits(self):
+        return self.lm.snapshot()[1]
 
     def get_state(self):
         with self.mu:
             # xmlrpc 的 struct 键必须是字符串, 故 tx 统一转 str
             return {"phase": {str(k): v for k, v in self.phase.items()},
-                    "db": dict(self.db)}
+                    "db": dict(self.db),
+                    "lock_mode": self.lock_mode}
 
     def apply_now(self, ops):
-        """对照组(加分项6)专用接口: 立即应用+同步刷盘, 不写任何 2PC 状态。
-        刻意朴素: 无 prepare/投票/决定日志/恢复/幂等, 供与 2PC 做故障对照。"""
+        """对照组(加分项6)专用接口: 立即应用+同步刷盘, 不写任何 2PC 状态,
+        也**故意不加锁**(对照组语义: 连并发控制都没有)。"""
         with self.mu:
             ok, writes, reads, reason = pre_execute(self.db, ops)
             if not ok:
@@ -208,6 +273,12 @@ class ReuseXMLRPCServer(SimpleXMLRPCServer):
     allow_reuse_address = True  # 类属性: 重启进程时端口可立即复用
 
 
+class ThreadedXMLRPCServer(socketserver.ThreadingMixIn, ReuseXMLRPCServer):
+    """多线程 RPC (加分项5): 每个请求一个线程, 支持多个事务真正交叠执行。
+    handler 自身的并发安全由 participant 的 mu + per-key 锁表保证。"""
+    daemon_threads = True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--id", required=True)
@@ -217,14 +288,26 @@ def main():
     ap.add_argument("--init", default="", help="首次启动的初始数据, 如 A=100,B=5")
     ap.add_argument("--flush-interval", type=float, default=0.5,
                     help="后台脏页刷盘间隔秒; 测试调大以制造'已应用未刷盘'窗口")
+    ap.add_argument("--lock-mode", choices=["nowait", "blocking"],
+                    default="nowait", help="锁冲突策略; blocking 用于死锁演示")
+    ap.add_argument("--lock-timeout", type=float, default=5.0,
+                    help="blocking 模式下等锁超时秒")
+    ap.add_argument("--lock-delay", type=float, default=0.0,
+                    help="持锁窗口内额外停留秒(测试用, 构造确定性交错)")
+    ap.add_argument("--single-thread", action="store_true",
+                    help="退回单线程 RPC(对照用, 默认多线程)")
     a = ap.parse_args()
 
     p = Participant(a.id, a.port, a.datadir, a.failpoint, a.init,
-                    a.flush_interval)
-    srv = ReuseXMLRPCServer(("127.0.0.1", a.port), logRequests=False)
-    for name in ("ping", "prepare", "commit", "get_state", "apply_now"):
+                    a.flush_interval, a.lock_mode, a.lock_timeout,
+                    a.lock_delay)
+    cls = ReuseXMLRPCServer if a.single_thread else ThreadedXMLRPCServer
+    srv = cls(("127.0.0.1", a.port), logRequests=False)
+    for name in ("ping", "prepare", "commit", "get_state", "apply_now",
+                 "get_locks", "get_waits", "cancel_tx"):
         srv.register_function(getattr(p, name), name)
-    p.log.info("%s启动完成, 监听 127.0.0.1:%d%s", p.tag, a.port,
+    p.log.info("%s启动完成, 监听 127.0.0.1:%d, 锁模式=%s%s", p.tag, a.port,
+               a.lock_mode,
                (", 故障注入点=" + a.failpoint) if a.failpoint else "")
     srv.serve_forever()
 

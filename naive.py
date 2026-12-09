@@ -23,7 +23,7 @@ from common import Failpoint, make_proxy, ops_brief, parse_ops, setup_logger
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ops", required=True)
-    ap.add_argument("--participants", default="p1:9001,p2:9002")
+    ap.add_argument("--participants", default="p1:19001,p2:19002")
     ap.add_argument("--failpoint", default="")
     a = ap.parse_args()
     socket.setdefaulttimeout(2.0)

@@ -22,11 +22,12 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-from common import WAL, load_json, make_proxy, save_json_atomic  # noqa: E402
+from common import (WAL, load_json, make_proxy, save_json_atomic)  # noqa: E402
+from waitfor import build_waitfor, find_cycle  # noqa: E402
 
 socket.setdefaulttimeout(25.0)
-P_PORTS = {"p1": 9001, "p2": 9002}
-C_PORT = 9000
+P_PORTS = {"p1": 19001, "p2": 19002}
+C_PORT = 19000
 INIT_DB = {"p1": {"A": 100}, "p2": {"B": 100}}
 
 
@@ -76,13 +77,14 @@ class Env:
             "%s 启动失败" % pid
         return p
 
-    def start_c(self, failpoint=""):
+    def start_c(self, failpoint="", extra=()):
         dd = os.path.join(self.dir, "coord")
         os.makedirs(dd, exist_ok=True)
         args = ["coordinator.py", "--port", str(C_PORT), "--datadir", dd,
-                "--participants", "p1:9001,p2:9002"]
+                "--participants", "p1:19001,p2:19002"]
         if failpoint:
             args += ["--failpoint", failpoint]
+        args += list(extra)
         p = self._popen("coord", args)
         assert wait_until(lambda: self.alive_rpc(C_PORT)), "协调者启动失败"
         return p
@@ -146,8 +148,20 @@ class Env:
         """事务前数据层快照(内存 db), 供断言1/断言3 作参照系。"""
         self.snaps[tx] = {pid: dict(self.state(pid)["db"]) for pid in P_PORTS}
 
-    def check_atomic(self, txs, log, expect=None):
+    def lock_graph(self):
+        """汇总各参与者的锁视图, 构建全局等待图(测试侧独立构建, 与检测器同源)。"""
+        lock_reports, wait_reports = [], []
+        for pid in P_PORTS:
+            px = make_proxy("127.0.0.1", P_PORTS[pid])
+            lock_reports.append((pid, px.get_locks()))
+            wait_reports.append((pid, px.get_waits()))
+        return build_waitfor(lock_reports, wait_reports)
+
+    def check_atomic(self, txs, log, expect=None, data_layer=True):
         """A0 三断言: 数据层 -> 决策层 -> 状态与数值层。
+
+        data_layer=False: 用于"多笔事务写同一批 key"的场景(T17/T19), 此时逐笔比对
+        快照会互相干扰, 改由场景自行断言总量守恒; 断言2/断言3(状态层)照常生效。
 
         断言1 数据层"是否出现部分更新": 相对事务前快照, 数据发生变化的参与者集合
               必须是 空集(中止/阻塞) 或 全部写参与者(提交); 其余即部分更新(作业第9条)。
@@ -169,12 +183,18 @@ class Env:
             st[pid], writes[pid] = per, wr
         ok = True
         for tx in txs:
-            pair = {st["p1"].get(tx), st["p2"].get(tx)}
+            # 只统计"本事务真正参与"的参与者(单节点事务不会在另一节点留下记录)
+            involved = {pid for pid in P_PORTS if st[pid].get(tx) is not None}
+            if not involved:
+                log.append("断言2 决策层无任何参与者记录 (tx=%s)" % tx)
+                ok = False
+                continue
+            pair = {st[pid].get(tx) for pid in involved}
             want = expect.get(tx)
             snap = self.snaps.get(tx, {})
             write_nodes = {pid for pid in P_PORTS if writes[pid].get(tx)}
             # 断言1 数据层: 部分更新
-            if snap:
+            if data_layer and snap:
                 changed = {pid for pid in P_PORTS
                            if self.state(pid)["db"] != snap[pid]}
                 if changed not in (set(), write_nodes):
@@ -183,8 +203,9 @@ class Env:
                     ok = False
             # 断言2 决策层: 全员一致结果(若已产生决定)
             if "COMMITTED" in pair and pair & {"ABORTED", "VOTED_NO"}:
-                log.append("断言2 决策层分裂: p1=%s p2=%s (tx=%s)"
-                           % (st["p1"].get(tx), st["p2"].get(tx), tx))
+                log.append("断言2 决策层分裂: %s (tx=%s)"
+                           % ({pid: st[pid].get(tx) for pid in sorted(involved)},
+                              tx))
                 ok = False
                 continue
             # 断言3 状态与数值层: 与预期严格一致
@@ -202,7 +223,11 @@ class Env:
                 log.append("断言3 期望全中止, 实际 %s (tx=%s)" % (pair, tx))
                 ok = False
                 continue
-            for pid in P_PORTS:
+            # 磁盘层仅在"该场景独占这批 key"时才有意义; 多事务同键时后写者会
+            # 合法覆盖先写者, 逐笔比对会误判, 改由场景自行断言总量/终值。
+            if not data_layer:
+                continue
+            for pid in involved:
                 dbp = os.path.join(self.dir, pid, "db.json")
                 wr_tx = writes[pid].get(tx, {})
                 if pair == {"COMMITTED"}:
@@ -213,7 +238,7 @@ class Env:
                         log.append("断言3 全COMMITTED但磁盘不等于后像: %s %s (tx=%s)"
                                    % (pid, load_json(dbp, {}), tx))
                         ok = False
-                elif snap:
+                elif data_layer and snap:
                     def disk_unchanged(pid=pid):
                         return load_json(os.path.join(self.dir, pid, "db.json"),
                                          {}) == snap[pid]
@@ -653,6 +678,163 @@ def t15_cost_comparison():
         env.stop_all()
 
 
+# ---------------------------------------------------------------- 第7组 并发与死锁(加分项3/5)
+
+def submit_pair(pairs, timeout=90):
+    """并发提交多笔事务: [(tx, ops), ...] -> {tx: result}"""
+    box = {}
+
+    def run(tx, ops):
+        try:
+            box[tx] = make_proxy("127.0.0.1", C_PORT).submit(tx, ops)
+        except Exception as e:  # noqa: BLE001
+            box[tx] = {"ok": False, "err": e.__class__.__name__}
+
+    ths = [threading.Thread(target=run, args=(tx, ops), daemon=True)
+           for tx, ops in pairs]
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join(timeout)
+    return box
+
+
+A_ONLY_50 = [{"node": "p1", "type": "ADD", "key": "A", "delta": -50}]
+A_ONLY_30 = [{"node": "p1", "type": "ADD", "key": "A", "delta": -30}]
+B_ONLY_50 = [{"node": "p2", "type": "ADD", "key": "B", "delta": 50}]
+XFER_AB = [{"node": "p1", "type": "ADD", "key": "A", "delta": -50},
+           {"node": "p2", "type": "ADD", "key": "B", "delta": 50}]
+XFER_BA = [{"node": "p2", "type": "ADD", "key": "B", "delta": -30},
+           {"node": "p1", "type": "ADD", "key": "A", "delta": 30}]
+
+
+def t16_parallel_disjoint():
+    """不相交事务并发: 两笔各占一台参与者(锁互不冲突), 应真正交叠执行。
+    用 --lock-delay 0.8 放大持锁窗口: 并行 ~0.9s, 串行则 ~1.6s, 以总耗时判定。"""
+    env = Env("t16")
+    try:
+        env.start_p("p1", extra=["--lock-delay", "0.8"])
+        env.start_p("p2", extra=["--lock-delay", "0.8"])
+        env.start_c()
+        t0 = time.time()
+        box = submit_pair([(161, A_ONLY_50), (162, B_ONLY_50)])
+        elapsed = time.time() - t0
+        ok = all(box[t].get("decision") is True for t in (161, 162))
+        ok = ok and elapsed < 1.3          # 串行需 ~1.6s, 并行应 ~0.9s
+        ok = ok and env.dbs() == {"p1": {"A": 50}, "p2": {"B": 150}}
+        report("T16 不相交事务并发->真交叠(%.2fs<1.3s)且都提交" % elapsed, ok,
+               "box=%s" % box)
+    finally:
+        env.stop_all()
+
+
+def t17_nowait_conflict():
+    """同 key 冲突 + nowait: 后到者立即投 No 并回滚, 客户端换新 tx_id 重试成功,
+    两笔最终都生效且无丢失更新 (A=100-50-30=20)。"""
+    env = Env("t17")
+    try:
+        env.start_p("p1", extra=["--lock-delay", "0.8"])
+        env.start_p("p2")
+        env.start_c()
+        box = submit_pair([(171, A_ONLY_50), (172, A_ONLY_30)])
+        okN = {t: box[t].get("decision") for t in (171, 172)}
+        ok = sorted(okN.values()) == [False, True]       # 一笔提交、一笔冲突回滚
+        winner = 171 if okN[171] else 172
+        loser = 172 if winner == 171 else 171
+        loser_ops = A_ONLY_50 if loser == 171 else A_ONLY_30
+        retry = make_proxy("127.0.0.1", C_PORT).submit(173, loser_ops)
+        ok = ok and retry.get("decision") is True
+        ok = ok and env.dbs()["p1"] == {"A": 20}         # 无丢失更新
+        report("T17 nowait冲突->一笔投No+重试后无丢失更新(A=20)", ok,
+               "first=%s retry=%s db=%s" % (okN, retry, env.dbs()))
+    finally:
+        env.stop_all()
+
+
+def t18_blocking_serialize():
+    """同 key 冲突 + blocking: 后到者等待, 前者提交释放锁后它才继续, 两笔都成功。
+    这是"阻塞式2PL"的正向验证(与 T17 的 nowait 策略对照)。"""
+    env = Env("t18")
+    try:
+        env.start_p("p1", extra=["--lock-mode", "blocking", "--lock-timeout", "10",
+                                 "--lock-delay", "0.8"])
+        env.start_p("p2")
+        env.start_c()
+        box = submit_pair([(181, A_ONLY_50), (182, A_ONLY_30)])
+        ok = all(box[t].get("decision") is True for t in (181, 182))
+        ok = ok and env.dbs()["p1"] == {"A": 20}
+        lg = env.log_text("p1")
+        ok = ok and "等待锁" in lg and "释放锁" in lg
+        errs = []
+        ok = ok and env.check_atomic([181, 182], errs, expect={181: "COMMIT",
+                                                              182: "COMMIT"},
+                                     data_layer=False)
+        report("T18 blocking冲突->后者等待, 串行化后两笔都提交(A=20)", ok,
+               "%s" % errs)
+    finally:
+        env.stop_all()
+
+
+def t19a_deadlock_undetected():
+    """交叉等待构造死锁, 关闭检测 => 双方永久挂起(死锁成立)。
+    tx1: 锁A@p1 -> 等B@p2 ;  tx2: 锁B@p2 -> 等A@p1  => 等待图成环。"""
+    env = Env("t19a")
+    try:
+        for pid in ("p1", "p2"):
+            env.start_p(pid, extra=["--lock-mode", "blocking",
+                                    "--lock-timeout", "30",
+                                    "--lock-delay", "1.2"])
+        env.start_c(extra=["--deadlock-detect", "off"])
+        submit_pair([(191, XFER_AB), (192, XFER_BA)])
+        time.sleep(6)
+        edges, mermaid = env.lock_graph()
+        cyc = find_cycle(edges)
+        ok = cyc is not None and set(cyc) == {191, 192}
+        pend = make_proxy("127.0.0.1", C_PORT).get_state()["pending"]
+        ok = ok and sorted(pend) == ["191", "192"]      # 两笔都没完成 = 挂起
+        g = make_proxy("127.0.0.1", C_PORT).get_waitfor()
+        ok = ok and set(g["cycle"]) == {191, 192}
+        with open(os.path.join(env.dir, "waitfor.mermaid"), "w",
+                  encoding="utf-8") as f:
+            f.write(mermaid + "\n")
+        report("T19a 交叉等待+检测off->死锁挂起(等待图成环)", ok,
+               "cycle=%s pending=%s" % (cyc, pend))
+    finally:
+        env.stop_all()
+
+
+def t19b_deadlock_detected():
+    """同一死锁, 开启检测 => 协调者发现环, 选环上最大 id(tx192)为受害者,
+    cancel 使其 prepare 返回 No -> 按既有 ABORT 路径回滚 -> 释放锁 -> tx191 完成。"""
+    env = Env("t19b")
+    try:
+        for pid in ("p1", "p2"):
+            env.start_p(pid, extra=["--lock-mode", "blocking",
+                                    "--lock-timeout", "30",
+                                    "--lock-delay", "1.2"])
+        env.start_c(extra=["--deadlock-detect", "on"])
+        submit_pair([(191, XFER_AB), (192, XFER_BA)])
+        ok = wait_until(lambda: len(make_proxy("127.0.0.1", C_PORT)
+                                    .get_state()["result"]) == 2, 40)
+        res = make_proxy("127.0.0.1", C_PORT).get_state()["result"]
+        ok = ok and res.get("191", {}).get("decision") is True
+        ok = ok and res.get("192", {}).get("decision") is False   # 被选中为受害者
+        ok = ok and wait_until(lambda: env.dbs() == {"p1": {"A": 50},
+                                                     "p2": {"B": 150}}, 10)
+        lg = env.log_text("coord")
+        ok = ok and "检测到死锁环" in lg and "选择受害者" in lg
+        ok = ok and any(f.startswith("waitfor-") for f in
+                        os.listdir(os.path.join(env.dir, "coord")))
+        errs = []
+        ok = ok and env.check_atomic([191, 192], errs,
+                                     expect={191: "COMMIT", 192: "ABORT"},
+                                     data_layer=False)
+        report("T19b 交叉等待+检测on->成环/选受害者/回滚后另一笔完成", ok,
+               "res=%s %s" % (res, errs))
+    finally:
+        env.stop_all()
+
+
 ALL = [("T1", t1_all_yes),
        ("T2", t2_one_no),
        ("T3", t3_dup_submit),
@@ -667,7 +849,12 @@ ALL = [("T1", t1_all_yes),
        ("T12", t12_blocking),
        ("T13", t13_naive_partial_update),
        ("T14", t14_2pc_preserves_total),
-       ("T15", t15_cost_comparison)]
+       ("T15", t15_cost_comparison),
+       ("T16", t16_parallel_disjoint),
+       ("T17", t17_nowait_conflict),
+       ("T18", t18_blocking_serialize),
+       ("T19a", t19a_deadlock_undetected),
+       ("T19b", t19b_deadlock_detected)]
 
 
 def main():

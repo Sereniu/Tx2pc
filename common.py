@@ -184,14 +184,23 @@ def rpc_call(proxy, method, args, deadline, log, interval=0.3, ctx=""):
 
 # ---------------------------------------------------------------- 持久化文件
 
-def save_json_atomic(path, obj):
-    """原子写：先写 .tmp 再 os.replace，崩溃时不会留下半个文件。"""
+def save_json_atomic(path, obj, retries=20):
+    """原子写：先写 .tmp 再 os.replace，崩溃时不会留下半个文件。
+    Windows 上 os.replace 可能因被测进程/杀毒软件短暂占用而报 PermissionError，
+    故对替换动作做小间隔重试（数据本身已 fsync 到 .tmp，重试不影响正确性）。"""
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(obj, f, ensure_ascii=False, indent=1)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    for i in range(retries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if i == retries - 1:
+                raise
+            time.sleep(0.02 * (i + 1))
 
 def load_json(path, default):
     if not os.path.exists(path):

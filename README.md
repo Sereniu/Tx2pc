@@ -10,15 +10,21 @@ XML-RPC 通信，WAL 持久化，故障注入与重启恢复，一键自动化�
 ## 目录结构
 
 ```
-common.py        公共库: WAL / 故障注入 / 幂等重试 RPC / 原子写盘 / 预执行语义
-coordinator.py   协调者进程 (端口 9000)
-participant.py   参与者进程 (端口 9001 / 9002)
+common.py        公共库: WAL / 故障注入 / 日志 / 幂等重试 RPC / 原子写盘 / 预执行语义 / DSL 解析
+lockmgr.py       参与者侧的进程级 per-key 锁表 (nowait|blocking, 全有或全无, 可被取消)
+waitfor.py       等待图构建 + 环检测 + 死锁检测器 (协调者后台线程, 加分项 4)
+coordinator.py   协调者进程 (端口 19000): 2PC 主流程 / 恢复续跑 / 死锁检测装配
+participant.py   参与者进程 (端口 19001 / 19002): 加锁->预执行->WAL->投票 / 提交-回滚 / 脏页刷盘
 main.py          客户端脚本 (提交事务, 同 tx_id 安全重试)
 naive.py         对照组: 无提交协议的本地多次写 (加分项 6 对照实验, 一次性进程)
-tests/run_tests.py  一键自动化测试 + 故障注入 (T1–T6, 8 个场景)
+tests/run_tests.py  一键自动化测试 + 故障注入 (T1–T19b, 20 个场景)
+docs/test_cases.md  测试用例规格 (分组/注入点/断言/事件时间线)
 scripts/         一键启动 / 停止脚本
-testrun/         测试运行产物 (每个场景的 WAL、db、日志)
+testrun/         测试运行产物 (每个场景的 WAL、db、日志、等待图)
 ```
+
+模块划分原则：**协议(2PC 状态机) / 并发控制(锁表) / 死锁检测(图论) / 存储(WAL+刷盘) 四者解耦**，
+`lockmgr.py` 与 `waitfor.py` 都不 import 协议代码，可单独测试与替换。
 
 ## 一键启动 / 提交 / 停止
 
@@ -56,6 +62,11 @@ python tests/run_tests.py          # 全跑; 也可 python tests/run_tests.py T1
 | T13 naive 直写中间崩（对照组） | naive.py `--failpoint after_first_apply` | 部分更新（总量 150≠200）且重启后不可恢复 |
 | T14 2PC 同类崩溃（实验组） | `before_decision_log` | 总量守恒 200，恢复一致 |
 | T15 成本对照 | 无 | 延迟/WAL/刷盘/RPC 轮数对照表（testrun/t15/cost.md） |
+| T16 不相交事务并发 | `--lock-delay 0.8` | 两笔真交叠（<1.3s）且都提交 |
+| T17 同 key 冲突(nowait) | 默认 nowait | 一笔投 No、换新 tx_id 重试后无丢失更新 A=20 |
+| T18 同 key 冲突(blocking) | `--lock-mode blocking` | 后到者等待，串行化后两笔都提交 |
+| T19a 交叉等待死锁(检测off) | `--deadlock-detect off` | 双方挂起，等待图成环 192→191→192 |
+| T19b 同一死锁(检测on) | `--deadlock-detect on` | 成环→选受害者→cancel→ABORT，另一笔完成 |
 
 每个场景结束都做**原子性不变量检查**：同一 tx 不允许一边 COMMITTED 一边 ABORTED。
 过程日志在 `testrun/<场景>/<节点>/<节点>.log`，可直接摘进报告。
@@ -95,6 +106,15 @@ python naive.py --ops "p1:A-50;p2:B+50" --failpoint after_first_apply   # 写到
 
 **幂等**：所有 handler 入口先查 `self.phase[tx]`，已处理直接返回缓存结果
 （参考实现 `detectDup` 的等价物）；协调者 `submit` 对已完结 tx 返回缓存结果。
+
+**并发控制（加分项 3/5）**：参与者进程级 per-key 锁表（ADD/PUT 排他、GET 共享），
+`prepare` **先加锁后读**、`commit/abort` 落盘后释放（strict 2PL）；加锁全有或全无，
+失败即回滚已拿的锁。冲突策略 `--lock-mode nowait`(默认，立即投 No)/`blocking`(等待)。
+
+**死锁检测（加分项 4）**：协调者 `--deadlock-detect on` 后每 0.3s 汇总各参与者
+`get_locks()/get_waits()` 构建全局等待图，输出 mermaid 并 `find_cycle` 找环；成环则选
+环上最大 tx id 为受害者，`cancel_tx` 让它的 prepare 返回 No —— **复用 vote-No 路径中止，
+不新增协议消息**。加锁顺序严格按 ops 给出（不排序），故"相反顺序 + blocking"可复现死锁。
 
 **恢复**：启动时重放 WAL（末尾半条撕裂记录丢弃）。
 - 协调者：只有 `PREPARING` → 重发 prepare；有 `DECIDED` 无 `DONE` → 按日志决定重发广播。

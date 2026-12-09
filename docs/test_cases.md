@@ -157,6 +157,55 @@
 
 ---
 
+## 第 7 组 并发与死锁（加分项 3 / 4 / 5）
+
+并发前提：两端默认用**多线程 RPC**（`ThreadingXMLRPCServer`），参与者持有**进程级 per-key
+锁表**，`prepare` 先加锁后读、`commit/abort` 落盘后释放（strict 2PL）。
+冲突策略开关：`--lock-mode nowait`(默认，冲突即投 No) / `blocking`(等待，可被死锁检测取消)；
+死锁检测开关：协调者 `--deadlock-detect on|off`。
+
+### T16 不相交事务并发 -> 真交叠
+- **操作**：tx161 只改 A@p1、tx162 只改 B@p2，并发提交；两参与者 `--lock-delay 0.8` 放大持锁窗口。
+- **断言**：两笔都 COMMIT；总耗时 < 1.3s（并行 ~0.9s，串行需 ~1.6s）；db 正确。
+- **意义**：证明确实是多线程并行，而不是排队串行。
+
+### T17 同 key 冲突（nowait）-> 投 No + 重试后无丢失更新
+- **操作**：tx171(-50)、tx172(-30) 并发改同一 key A@p1；先到者持锁，后到者立即投 No 回滚；
+  客户端用**新 tx_id** 重试失败的那笔。
+- **断言**：一笔 COMMIT、一笔 ABORT；重试成功；最终 A=100-50-30=20（无丢失更新）。
+- **报告口径**：nowait 策略下死锁不可能发生，代价是冲突时多一次客户端重试。
+
+### T18 同 key 冲突（blocking）-> 串行化后两笔都成功
+- **操作**：同上，但 p1 `--lock-mode blocking --lock-timeout 10`。
+- **断言**：后到者等待（日志"等待锁 key=A"）→ 前者提交释放锁 → 后者加锁成功 → 两笔都 COMMIT，A=20。
+- **意义**：阻塞式 2PL 的正确性；与 T17 构成"两种冲突策略"的对照。
+
+### T19a 交叉等待 + 检测关闭 -> 死锁成立（挂起）
+- **操作**：tx191 `p1:A-50;p2:B+50`（先锁 A 再锁 B）、tx192 `p2:B-30;p1:A+30`（先锁 B 再锁 A），
+  两端 `--lock-mode blocking --lock-timeout 30 --lock-delay 1.2`，协调者 `--deadlock-detect off`。
+- **断言**：6s 后两笔均未完成；由各参与者 `get_locks()/get_waits()` 汇总出的等待图成环
+  `tx192 -> tx191 -> tx192`。
+- **意义**：证明"相反加锁顺序 + 阻塞等待"确实构成死锁，检测关闭时无人解锁。
+
+### T19b 同一死锁 + 检测开启 -> 检测成环、选受害者、恢复
+- **操作**：同上，协调者 `--deadlock-detect on`。
+- **断言**：协调者日志出现等待图与"检测到死锁环"、`waitfor-tx-192.mermaid` 落盘；
+  选环上最大 id（tx192）为受害者，`cancel_tx` 使其 `prepare` 返回 No（复用 vote-No 路径中止）；
+  tx192 ABORT、tx191 COMMIT；最终 A=50、B=150；A0 决策层一致。
+- **意义**：死锁检测不需要新增协议消息，只是"把环上一个事务变成投 No"。
+
+### 等待图产出
+协调者把 mermaid 图写入 `<coord-datadir>/waitfor-tx-<id>.mermaid`，例如 T19b 实际输出：
+```
+graph LR
+  tx192 -->|等 A@p1| tx191
+  tx191 -->|等 B@p2| tx192
+```
+报告中可直接用 mermaid 渲染；T19a 的图由测试侧 `env.lock_graph()` 独立重建后另存
+`testrun/t19a/waitfor.mermaid`。
+
+---
+
 ## 附录 A：故障注入点清单
 
 | 注入点 | 进程 | 位置语义 | 用于场景 |
@@ -171,6 +220,44 @@
 | `--flush-interval N` | 参与者 | 拉长脏页刷盘间隔制造窗口 | T8 |
 | `after_first_apply` | naive 写手(naive.py) | 两次顺序直写之间 | T13 |
 | 外部 terminate | 任意 | OS 层杀进程（非预埋点） | T5/T6 |
+
+## 附录 D：T18 / T19b 事件时间线（报告"结果分析"用）
+
+### T18（blocking 冲突 -> 串行化）
+| 时刻 | 事件 | 锁表(p1) | WAL |
+|---|---|---|---|
+| t0 | tx181 prepare 到达 p1，读 A=100 前**加 X 锁 A** | A→181 | — |
+| t0 | tx181 预执行 A-50=50（**只算不写**） | A→181 | 写 PREPARED(181, writes={A:50}) |
+| t0 | tx181 持锁停留 0.8s（`--lock-delay`，模拟长事务） | A→181 | — |
+| t0+ε | tx182 prepare 到达 p1，请求锁 A | A→181 | — |
+| t0+ε | tx182 **进入等待**（登记 waits{182:A}，不持 mu，不占 WAL） | A→181 | — |
+| t0+0.8 | tx181 返回 Yes；协调者写 DECIDED(COMMIT)、广播 | A→181 | coord: DECIDED |
+| t0+0.8 | p1 commit(181)：写 COMMITTED → 应用 A=50 → **释放锁 A** | ∅ | 写 COMMITTED(181) |
+| t0+0.8 | tx182 被唤醒，重新加锁成功 | A→182 | — |
+| t0+0.8 | tx182 预执行：读 A=50（**看到已提交值**）→ 50-30=20 | A→182 | 写 PREPARED(182, writes={A:20}) |
+| t0+1.6 | tx182 返回 Yes → DECIDED(COMMIT) → 写 COMMITTED → 应用 A=20 → 释放锁 | ∅ | 写 COMMITTED(182) |
+
+要点：等待发生在**加锁**阶段、不持 `self.mu`，所以同进程其它 handler（含 page cleaner）照常执行；
+后者读到的是前者**已提交**的值，故 A=20 而非 100-30=70（无丢失更新）。
+
+### T19b（交叉等待死锁 -> 检测 -> 受害者回滚）
+| 时刻 | tx191 (p1→p2) | tx192 (p2→p1) | 锁表 / 等待边 |
+|---|---|---|---|
+| t0 | 加锁 A@p1 成功，写 PREPARED(191)，持锁 1.2s | — | p1: A→191 |
+| t0+ε | — | 加锁 B@p2 成功，写 PREPARED(192)，持锁 1.2s | p2: B→192 |
+| t1≈t0+1.2 | 向 p2 请求 B → **等待**（waits{191:B}） | 向 p1 请求 A → **等待**（waits{192:A}） | 边：191→192, 192→191 ⇒ **成环** |
+| t1+0.3 | — | — | 检测线程汇总 `get_locks()/get_waits()`，输出 mermaid，`find_cycle` 命中环 |
+| t1+0.3 | — | 收到 `cancel_tx(192)`：`cancelled` 置位、唤醒 | 选受害者=环上最大 id |
+| t1+0.3 | — | 阻塞中的 prepare 检查到取消 → 释放已拿锁 → 投 **No**，写 VOTED_NO | p1: A→191（192 未拿到 A） |
+| t1+0.3 | — | 协调者收齐投票（p1 No）→ 写 DECIDED(ABORT) → 广播 abort | p2: B→192 仍持有 |
+| t1+0.3 | — | p2 commit(192, abort)：写 ABORTED → **释放 B** | p2: B→∅ |
+| t1+0.3 | 被唤醒，加锁 B 成功 → 预执行 B=100+50=150 → 写 PREPARED(191) | — | p2: B→191 |
+| t1+1.2 | 返回 Yes → DECIDED(COMMIT) → p1 commit(191) 写 COMMITTED、A=50；p2 同理 B=150 | — | 全释放 |
+| 终态 | **COMMITTED**（A=50, B=150） | **ABORTED**（无写入） | A0 断言：无部分更新、决策层一致 |
+
+要点：① 环由"应用给定的加锁顺序相反"造成，故 `_prepare_order` 严格按 ops 顺序、**不排序**
+（排序加锁是另一种预防手段，报告可作对照讨论）；② 取消走的是既有 vote-No 路径，**没有新增
+协议消息**；③ 受害者选"环上最大 tx id"是简单确定策略，工程上可换成"最少持锁者/最早开始者"。
 
 ## 附录 C：已知局限（报告"结果分析/局限性"素材）
 

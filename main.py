@@ -29,7 +29,7 @@ def main():
     ap.add_argument("--tx", type=int, required=True, help="事务 id(重试必须复用)")
     ap.add_argument("--ops", required=True,
                     help='简写 "p1:A-50;p2:B+50" 或 JSON 数组, 见文件头注释')
-    ap.add_argument("--coord-port", type=int, default=9000)
+    ap.add_argument("--coord-port", type=int, default=19000)
     ap.add_argument("--retry", type=int, default=5, help="RPC 失败时的重试次数")
     a = ap.parse_args()
     socket.setdefaulttimeout(2.0)
